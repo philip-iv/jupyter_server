@@ -73,8 +73,10 @@ class MappingKernelManager(MultiKernelManager):
     _kernel_ports: dict[str, list[int]] = Dict()  # type: ignore[assignment]
 
     _culler_callback = None
+    _busy_updater_callback = None
 
     _initialized_culler = False
+    _initialized_busy_updater = False
 
     @default("root_dir")
     def _default_root_dir(self):
@@ -120,6 +122,21 @@ class MappingKernelManager(MultiKernelManager):
         config=True,
         help="""Whether to consider culling kernels which are busy.
         Only effective if cull_idle_timeout > 0.""",
+    )
+
+    update_busy_kernels = Bool(
+        True,
+        config=True,
+        help="""Whether to periodically update last_activity for busy kernels.
+        This can help prevent busy kernels from being prematurely culled during long-running computations.""",
+    )
+
+    update_busy_interval_default = 60  # 1 minute
+    update_busy_interval = Integer(
+        update_busy_interval_default,
+        config=True,
+        help="""The interval (in seconds) on which to check for busy kernels and update their activity.
+        Only effective if update_busy_kernels is True.""",
     )
 
     buffer_offline_messages = Bool(
@@ -267,6 +284,10 @@ class MappingKernelManager(MultiKernelManager):
         # Initialize culling if not already
         if not self._initialized_culler:
             self.initialize_culler()
+
+        # Initialize busy kernel activity updater if not already
+        if not self._initialized_busy_updater:
+            self.initialize_busy_updater()
         assert kernel_id is not None
         return kernel_id
 
@@ -673,6 +694,35 @@ class MappingKernelManager(MultiKernelManager):
 
         self._initialized_culler = True
 
+    def initialize_busy_updater(self):
+        """Start busy kernel activity updater if 'update_busy_kernels' is True.
+
+        Regardless of that value, set flag that we've been here.
+        """
+        if (
+            not self._initialized_busy_updater
+            and self.update_busy_kernels
+            and self._busy_updater_callback is None
+        ):
+            _ = IOLoop.current()
+            if self.update_busy_interval <= 0:  # handle case where user set invalid value
+                self.log.warning(
+                    "Invalid value for 'update_busy_interval' detected (%s) - using default value (%s).",
+                    self.update_busy_interval,
+                    self.update_busy_interval_default,
+                )
+                self.update_busy_interval = self.update_busy_interval_default
+            self._busy_updater_callback = PeriodicCallback(
+                self.update_busy_kernels_activity, 1000 * self.update_busy_interval
+            )
+            self.log.info(
+                "Updating activity for busy kernels every %s seconds ...",
+                self.update_busy_interval,
+            )
+            self._busy_updater_callback.start()
+
+        self._initialized_busy_updater = True
+
     async def cull_kernels(self):
         """Handle culling kernels."""
         self.log.debug(
@@ -687,6 +737,20 @@ class MappingKernelManager(MultiKernelManager):
             except Exception as e:
                 self.log.exception(
                     "The following exception was encountered while checking the idle duration of kernel %s: %s",
+                    kernel_id,
+                    e,
+                )
+
+    async def update_busy_kernels_activity(self):
+        """Update last_activity for busy kernels to keep them alive."""
+        self.log.debug("Checking busy kernels to update their activity...")
+        """Create a separate list of kernels to avoid conflicting updates while iterating"""
+        for kernel_id in list(self._kernels):
+            try:
+                await self.update_kernel_activity_if_busy(kernel_id)
+            except Exception as e:
+                self.log.exception(
+                    "The following exception was encountered while updating activity for kernel %s: %s",
                     kernel_id,
                     e,
                 )
@@ -736,6 +800,29 @@ class MappingKernelManager(MultiKernelManager):
                     idle_duration,
                 )
                 await ensure_async(self.shutdown_kernel(kernel_id))
+
+    async def update_kernel_activity_if_busy(self, kernel_id):
+        """Update last_activity for a kernel if it is busy."""
+        kernel = self._kernels[kernel_id]
+
+        # Skip dead kernels
+        if getattr(kernel, "execution_state", None) == "dead":
+            return
+
+        # Check if kernel has activity tracking enabled
+        if not hasattr(kernel, "last_activity"):
+            return
+
+        # Only update activity if kernel is busy
+        if getattr(kernel, "execution_state", None) == "busy":
+            self.last_kernel_activity = kernel.last_activity = utcnow()
+
+            self.log.debug(
+                "Updated activity for busy kernel '%s' (%s): %s",
+                kernel.kernel_name,
+                kernel_id,
+                kernel.last_activity,
+            )
 
 
 # AsyncMappingKernelManager inherits as much as possible from MappingKernelManager,
