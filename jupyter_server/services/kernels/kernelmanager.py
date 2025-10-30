@@ -602,6 +602,9 @@ class MappingKernelManager(MultiKernelManager):
             msg = session.deserialize(fed_msg_list, content=False)
 
             msg_type = msg["header"]["msg_type"]
+            if msg_type == 'execute_input':
+                msg = session.deserialize(fed_msg_list)
+                self.log.debug(msg['content']['code'], extra={'audit':'True', 'username':os.environ.get("LOGNAME", ""), 'dac.dataset':'nbt_audit_logs'})
             parent_header = msg.get("parent_header")
             parent_msg_type = None if parent_header is None else parent_header.get("msg_type")
             if (
